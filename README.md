@@ -20,8 +20,7 @@ The project is designed for pipelines that span multiple tools (RDKit -> Docking
 - [11. Atom Mapping and Reversibility](#11-atom-mapping-and-reversibility)
 - [12. Reproducibility and Auditability](#12-reproducibility-and-auditability)
 - [13. Optional Engines and Graceful Degradation](#13-optional-engines-and-graceful-degradation)
-- [14. Troubleshooting](#14-troubleshooting)
-- [15. License](#15-license)
+- [14. License](#14-license)
 
 ## 1. Why MicrostateLedger
 
@@ -310,54 +309,6 @@ Expected behavior:
 - Missing optional tools should produce explicit decisions/logs instead of silent failure.
 - You can combine minimal core usage with selectively enabled advanced stages.
 
-## 14. Troubleshooting
-
-### Q1: `pip install` fails with SOCKS/proxy errors
-
-Symptom:
-
-- `Missing dependencies for SOCKS support`
-
-Fix:
-
-```bash
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-python -m pip install --index-url https://pypi.org/simple MicrostateLedger
-```
-
-### Q2: `No space left on device`
-
-Symptom:
-
-- Build/install/temp operations fail due to full system partition.
-
-Fix:
-
-- Clean pip cache (`~/.cache/pip`)
-- Clean temporary files under `/tmp`
-- Move large non-project caches to data disks on shared servers
-
-### Q3: `msl` command not found
-
-Fix:
-
-```bash
-python -m pip install MicrostateLedger
-msl --help
-```
-
-If still missing, ensure you are in the correct environment:
-
-```bash
-which python
-which msl
-```
-
-### Q4: Stage records `missing_env` or skips optional components
-
-This is expected when optional engine environments are not installed.
-Use core commands first, then install corresponding extras/envs for that stage.
-
-## 15. License
+## 14. License
 
 See `LICENSE`.
