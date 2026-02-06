@@ -1,0 +1,12 @@
+include README.md
+include LICENSE
+include msl.toml
+include licenses_allowlist.json
+recursive-include msl *.py
+recursive-include msl/resources *
+recursive-include schemas *.sql
+recursive-include policies *.yaml
+recursive-include scripts *.py *.sh
+
+global-exclude __pycache__
+global-exclude *.pyc

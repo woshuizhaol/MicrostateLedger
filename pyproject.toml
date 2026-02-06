@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "microstateledger"
+version = "0.1.0"
+description = "Microstate version-control system for drug discovery workflows"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
+authors = [
+  { name = "MicrostateLedger Team" }
+]
+keywords = ["cheminformatics", "microstate", "provenance", "rdkit", "docking", "md"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: OS Independent",
+]
+
+dependencies = [
+  "typer>=0.9",
+  "pyyaml>=6",
+  "tomli; python_version < \"3.11\"",
+]
+
+[project.optional-dependencies]
+cheminformatics = [
+  "rdkit-pypi>=2022.9.5",
+  "dimorphite-dl>=1.2",
+]
+docking = [
+  "meeko>=0.5",
+]
+md = [
+  "openff-toolkit>=0.14",
+  "openff-interchange>=0.3",
+  "openmm>=8.0",
+]
+charges = [
+  "numpy>=1.23",
+]
+repro = [
+  "dvc>=3.0",
+  "datalad>=0.18",
+]
+dev = [
+  "pytest>=7",
+  "pytest-cov>=4",
+  "build>=1.2",
+]
+
+[project.scripts]
+msl = "msl.cli:app"
+
+[project.urls]
+Homepage = "https://example.invalid/microstateledger"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["msl", "msl.*"]
+exclude = ["*.__pycache__"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+norecursedirs = ["tools", "envs", "qa_runs", "demo_runs", "objects", "runs", "reports", "schemas", ".datalad", ".dvc", ".git"]
+

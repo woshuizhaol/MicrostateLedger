@@ -1,0 +1,16 @@
+[project]
+name = "MicrostateLedger"
+root = "/data/workplace/wyx/MicrostateLedger"
+objects_dir = "objects"
+runs_dir = "runs"
+reports_dir = "reports"
+policy = "policies/default.yaml"
+ledger_db = "ledger.sqlite"
+
+[envs]
+conda = "/data/workplace/miniconda/bin/conda"
+base_dir = "envs"
+
+[logging]
+level = "INFO"
+log_dir = "logs"

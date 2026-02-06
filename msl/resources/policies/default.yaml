@@ -1,0 +1,59 @@
+project:
+  ph: {min: 6.4, max: 8.4}
+  max_microstates: 64
+
+stages:
+  rdkit_ingest:
+    standardize: true
+    keep_salts: false
+
+  pre_docking_enum:
+    protonation:
+      method: dimorphite_dl
+      max_variants: 32
+    tautomer:
+      method: rdkit_tautomer_enumerator
+      max_tautomers: 32
+    stereo:
+      enumerate_if_undefined: true
+      max_isomers: 16
+    select_microstates:
+      strategy: "keep_all_if_total<=32_else_topk"
+      k: 16
+      rank_features: [formal_charge_distance_to_0, hbd_hba_balance, rdkit_score]
+
+  conformer_generation:
+    method: [rdkit_etkdg, peas]
+    rdkit_etkdg:
+      n: 50
+      prune_rmsd: 0.5
+    peas:
+      enabled_if: "rot_bonds>=6"
+    select_conformers:
+      k: 10
+      by: [energy, diversity_cluster]
+
+  docking:
+    engine: vina
+    poses_per_conformer: 5
+    select_poses:
+      k_total: 20
+      by: [vina_score]
+
+  pre_md:
+    charge:
+      method: pype_resp
+      qm_level: "HF/6-31G*"
+      multi_conformer: true
+      n_conformers: 5
+    parameterize:
+      engine: openff_interchange
+      forcefield: "openff-2.1.0"
+    select_final:
+      k_microstates: 1
+      by: [dock_score, strain_energy, charge_quality]
+
+  md_feedback:
+    check_chirality: true
+    check_cis_trans: true
+    check_bond_order_consistency: true

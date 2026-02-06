@@ -1,0 +1,40 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+
+# Build / packaging
+dist/
+build/
+*.egg-info/
+
+# Local envs and runtime payload
+envs/
+.conda/
+
+# Runtime outputs
+objects/
+runs/
+reports/
+qa_runs/
+demo_runs/
+ultimate_test_runs/
+test_final_runs/
+test_extra_runs/
+logs/
+
+# Data/DB artifacts
+*.sqlite
+*.db
+*.dvc
+.dvc/
+.dvcignore
+.datalad/
+.datalad_home/
+
+# Misc temporary
+timer.dat
+psi*.out
+psi.*

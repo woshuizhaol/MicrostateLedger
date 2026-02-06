@@ -1,0 +1,4 @@
+{
+  "allow_missing": ["build", "pytest", "typer"],
+  "allow_licenses": []
+}
