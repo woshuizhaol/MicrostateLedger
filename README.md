@@ -1,470 +1,363 @@
 # MicrostateLedger
 
-MicrostateLedger 是一个面向药物发现流程的“微观态版本控制系统”。
+MicrostateLedger is a microstate version-control system for drug discovery workflows.
+It turns protonation, tautomer, stereochemistry, conformation, and mapping decisions into first-class tracked objects.
 
-它把分子在不同阶段的状态变化（质子化、互变异构、手性/EZ、构象、配位）转成可追溯、可比较、可回滚的数据资产，覆盖从 RDKit 到 Docking、MD 的工程链路。
+The project is designed for pipelines that span multiple tools (RDKit -> Docking -> MD -> QM) and need traceability, reproducibility, and team-safe collaboration.
 
-## 目录
-- [1. 项目定位](#1-项目定位)
-- [2. 核心能力](#2-核心能力)
-- [3. 架构总览](#3-架构总览)
-- [4. 仓库结构](#4-仓库结构)
-- [5. 环境要求](#5-环境要求)
-- [6. 安装方式](#6-安装方式)
-- [7. 快速开始](#7-快速开始)
-- [8. 配置说明](#8-配置说明)
-- [9. 命令手册](#9-命令手册)
-- [10. 数据模型与ID规则](#10-数据模型与id规则)
-- [11. 映射与可逆性](#11-映射与可逆性)
-- [12. 可复现与审计](#12-可复现与审计)
-- [13. 终极门禁（Ultimate Release Gate）](#13-终极门禁ultimate-release-gate)
-- [14. GitHub 与 PyPI 发布前清单](#14-github-与-pypi-发布前清单)
-- [15. 常见问题](#15-常见问题)
-- [16. 许可证](#16-许可证)
+## Table of Contents
 
----
+- [1. Why MicrostateLedger](#1-why-microstateledger)
+- [2. Core Capabilities](#2-core-capabilities)
+- [3. System Architecture](#3-system-architecture)
+- [4. Repository Layout](#4-repository-layout)
+- [5. Requirements](#5-requirements)
+- [6. Installation](#6-installation)
+- [7. Quick Start](#7-quick-start)
+- [8. Configuration](#8-configuration)
+- [9. CLI Command Guide](#9-cli-command-guide)
+- [10. Data Model and Stable IDs](#10-data-model-and-stable-ids)
+- [11. Atom Mapping and Reversibility](#11-atom-mapping-and-reversibility)
+- [12. Reproducibility and Auditability](#12-reproducibility-and-auditability)
+- [13. Optional Engines and Graceful Degradation](#13-optional-engines-and-graceful-degradation)
+- [14. Troubleshooting](#14-troubleshooting)
+- [15. License](#15-license)
 
-## 1. 项目定位
+## 1. Why MicrostateLedger
 
-MicrostateLedger 解决的是“化学正确性 + 工程可追踪性”双重问题：
+In practical molecular workflows, the same compound can appear in many chemically distinct states:
 
-- 化学侧：同一化合物存在多微观态，不同软件阶段可能引入状态漂移。
-- 工程侧：跨软件格式转换导致原子编号重排，团队复现困难。
+- Protonation states
+- Tautomers
+- Stereochemical variants (including undefined centers)
+- Multiple conformers
+- Tool-specific atom indexing or topology representations
 
-项目目标：
+Without strict tracking, teams frequently lose consistency between stages.
+MicrostateLedger solves this by introducing ledger-backed object lineage and stable IDs across the full workflow.
 
-1. 每个微观态都有稳定 ID。
-2. 每一步选择都有 decision 记录。
-3. 每个输出工件都有哈希与 run 关联。
-4. 异常能自动回指并给出动作建议。
-5. 支持 diff / rollback / provenance 导出。
+## 2. Core Capabilities
 
----
+- Stable IDs for compounds, microstates, conformers, poses, receptors, and artifacts
+- Full provenance in SQLite (`runs`, `decisions`, `anomalies`, `edges`, `artifacts`)
+- Policy-driven enumeration and pruning (`Top-k`, caps, stage-specific rules)
+- Sidecar atom mapping for cross-software consistency
+- Diff utilities for chemistry, geometry, charge, and pipeline execution
+- Batch execution with resume support and crash-safe state files
+- Optional DVC/DataLad/lwreg integrations for data governance
 
-## 2. 核心能力
+## 3. System Architecture
 
-- 稳定对象标识：`CompoundID / MicrostateID / ConformerID / PoseID / ArtifactID`
-- 微观态枚举：protonation / tautomer / stereo
-- 构象生成：RDKit ETKDG + PEAS（按策略自动选择）
-- Docking 链路：PDBQT 导出、pose 入账、Top-k 选择
-- 电荷链路：gasteiger / PyPE_RESP 输入与输出对齐
-- MD 参数化：OpenFF Interchange + OpenMM/GROMACS/AMBER 工件
-- 异常闭环：手性翻转、E/Z 漂移、化学式变化检测与建议
-- 可复现工程：SQLite ledger、artifact 哈希、commands log、gate report
+MicrostateLedger is organized in three layers:
 
----
+1. Ledger Core (`msl/`)
+- CLI, DB schema access, config handling, ID generation, and run/audit recording.
 
-## 3. 架构总览
+2. Tool Drivers (`scripts/`)
+- RDKit ingest/enumeration, conformer generation, docking prep/ingest helpers, charge tools, MD feedback checks.
 
-三层架构：
+3. Object Store (`objects/`, `runs/`, `reports/`)
+- All generated artifacts, run outputs, and report files.
 
-1. Ledger Core（`msl/`）
-- 配置解析、ID、DB schema、CLI orchestration。
+Each workflow action writes both files and ledger records, so every output can be traced to inputs, policy, tool, and run context.
 
-2. Driver Scripts（`scripts/` + `msl/resources/scripts/`）
-- RDKit、PEAS、Meeko、OpenFF、PyPE_RESP 等具体执行脚本。
+## 4. Repository Layout
 
-3. Artifact 层（运行时目录）
-- `objects/`、`runs/`、`reports/` 等工件与报告目录（通常不入库）。
+- `msl/`: Python package source
+- `scripts/`: stage driver scripts
+- `schemas/`: SQL schema definitions
+- `policies/`: policy templates
+- `tests/`: unit and regression tests
+- `bin/`: wrapper scripts for environment-isolated execution
+- `msl.toml`: default project config
+- `README.md`: user guide
 
-典型流程：
+## 5. Requirements
 
-`ingest -> perceive -> enumerate -> conformers -> dock-prep/dock-ingest -> charge -> md-param -> md-feedback`
+Minimum:
 
----
+- Linux (recommended)
+- Python 3.10+
+- SQLite 3
 
-## 4. 仓库结构
+Optional tooling by stage:
 
-```text
-MicrostateLedger/
-  msl/                     # 核心包
-  scripts/                 # 可直接运行的驱动脚本
-  msl/resources/           # 打包内置资源（fallback）
-  schemas/ledger.sql       # SQLite schema
-  policies/default.yaml    # 默认策略
-  tests/                   # 单元与回归测试
-  docs/                    # 说明文档
-  pyproject.toml           # 打包与依赖定义
-  msl.toml                 # 运行配置样例
-```
+- RDKit, Dimorphite (enumeration/perception)
+- Meeko, AutoDock Vina (docking)
+- OpenFF Interchange, OpenMM (MD parameterization/smoke runs)
+- PyPE_RESP / external QM tools (charge workflows)
+- DVC, DataLad, lwreg (governance integrations)
 
-说明：
+## 6. Installation
 
-- `msl/resources/*` 与仓库同名资源是双轨设计。
-- 当仓库脚本不可用时，CLI 会自动 fallback 到 `~/.microstateledger/resources/<version>/`。
-
----
-
-## 5. 环境要求
-
-推荐：
-
-- OS：Linux
-- Python：`>=3.10`
-- 包管理：`pip`（核心）+ `conda`（多工具环境隔离）
-
-核心 Python 依赖（自动安装）：
-
-- `typer>=0.9`
-- `pyyaml>=6`
-- `tomli`（仅 Python < 3.11）
-
-可选能力依赖（按需）：
-
-- cheminformatics：RDKit / Dimorphite
-- docking：Meeko / Vina
-- md：OpenFF toolkit / Interchange / OpenMM
-- repro：DVC / DataLad
-
----
-
-## 6. 安装方式
-
-### 6.1 开发/源码安装（推荐）
+### 6.1 Install from PyPI (recommended for users)
 
 ```bash
-git clone <your-repo-url>
-cd MicrostateLedger
-python -m pip install -e .
+python -m pip install MicrostateLedger
 ```
 
-如果网络代理或离线限制导致 build isolation 拉依赖失败，可用：
-
-```bash
-python -m pip install -e . --no-build-isolation --no-deps
-```
-
-### 6.2 从构建产物安装（wheel）
-
-```bash
-python -m pip install dist/microstateledger-0.1.0-py3-none-any.whl
-```
-
-### 6.3 PyPI 现状
-
-当前版本 `0.1.0` 尚未公开发布到 PyPI，因此直接执行：
-
-```bash
-pip install MicrostateLedger
-```
-
-会返回 `No matching distribution found`。发布后再改用该命令。
-
-### 6.4 server 专用 wrapper 脚本说明
-
-`bin/msl`、`bin/rdkit_python` 等脚本是服务器路径硬编码包装器（包含固定 `ROOT` 和 `CONDA` 路径）。
-
-在新机器上：
-
-- 要么修改这些脚本里的路径；
-- 要么直接使用可移植命令：`python -m msl.cli ...`。
-
----
-
-## 7. 快速开始
-
-### 7.1 初始化
-
-```bash
-python -m msl.cli init --config msl.toml
-python -m msl.cli migrate --config msl.toml
-```
-
-### 7.2 从 SMILES 到微观态
-
-```bash
-CID=$(python -m msl.cli ingest "CCO" --config msl.toml)
-python -m msl.cli perceive "$CID" --config msl.toml
-python -m msl.cli enumerate "$CID" --config msl.toml
-```
-
-### 7.3 构象与 docking 准备
-
-```bash
-MID=<your_microstate_id>
-python -m msl.cli conformers "$MID" --method rdkit --n 20 --topk 5 --seed 20260206 --config msl.toml
-python -m msl.cli dock-prep "$MID" <conformer_id> --config msl.toml
-```
-
-### 7.4 电荷与 MD 参数化
-
-```bash
-python -m msl.cli charge "$MID" --method gasteiger --config msl.toml
-python -m msl.cli md-param "$MID" --config msl.toml
-```
-
-### 7.5 MD 反馈
-
-```bash
-python -m msl.cli md-feedback "$MID" <probe_snapshot.sdf> --config msl.toml
-```
-
-### 7.6 一键 demo
-
-```bash
-python -m msl.cli demo CCO --out-dir ./demo_runs --config msl.toml
-```
-
----
-
-## 8. 配置说明
-
-### 8.1 `msl.toml`
-
-```toml
-[project]
-name = "MicrostateLedger"
-root = "/path/to/MicrostateLedger"
-objects_dir = "objects"
-runs_dir = "runs"
-reports_dir = "reports"
-policy = "policies/default.yaml"
-ledger_db = "ledger.sqlite"
-
-[envs]
-conda = "/path/to/conda"
-base_dir = "envs"
-
-[logging]
-level = "INFO"
-log_dir = "logs"
-```
-
-关键点：
-
-- `root` 决定相对目录的解析基准。
-- `envs.base_dir` 对应多工具环境根目录。
-- `policy` 是所有阶段决策的上游输入。
-
-### 8.2 `policies/default.yaml`
-
-主键说明：
-
-- `project.ph`：感知与枚举 pH 范围
-- `project.max_microstates`：全局微观态上限
-- `stages.pre_docking_enum.*`：枚举与 Top-k 策略
-- `stages.conformer_generation.*`：构象方法与筛选
-- `stages.docking.*`：pose 选择策略
-- `stages.pre_md.*`：电荷、参数化、最终态选择
-- `stages.md_feedback.*`：异常检查开关
-
----
-
-## 9. 命令手册
-
-CLI 总览：
+CLI entrypoint after install:
 
 ```bash
 msl --help
 ```
 
-主要命令组：
-
-### 9.1 初始化与数据库
-
-- `init`：初始化 ledger
-- `migrate`：schema 迁移
-
-### 9.2 化学流程主链
-
-- `ingest`：标准化并注册 compound
-- `perceive`：风险感知
-- `enumerate`：枚举微观态
-- `conformers`：生成构象
-- `dock-prep` / `dock-ingest` / `dock-select`
-- `charge`：电荷生成或导入
-- `md-param`：MD 系统参数化
-- `md-feedback` / `md-transition`
-
-### 9.3 差分与审计
-
-- `diff-microstate`
-- `diff-conformer`
-- `diff-charge`
-- `diff-pipeline`
-- `prov-export`
-
-### 9.4 运维与恢复
-
-- `batch`：支持 state 文件续跑
-- `clean-invalid-microstates`
-- `policy-snapshot` / `checkout`
-- `inject`：人工注入微观态
-
-### 9.5 数据与外部系统
-
-- `dvc-init` / `dvc-track`
-- `datalad-init` / `datalad-save`
-- `lwreg-init` / `lwreg-register`
-- `receptor-add`
-
-说明：所有命令支持 `--help`，例如：
+### 6.2 Install from source (development)
 
 ```bash
-msl conformers --help
-```
-
----
-
-## 10. 数据模型与ID规则
-
-核心表：
-
-- `runs`：执行记录（stage/tool/params/status）
-- `compounds`
-- `microstates`
-- `conformers`
-- `poses`
-- `systems`
-- `artifacts`
-- `edges`
-- `decisions`
-- `anomalies`
-- `atom_maps`
-
-ID 规则（摘要）：
-
-- `CompoundID = C-<reg_hash_prefix>`
-- `MicrostateID = M-sha256(fixedH_inchi|formal_charge|stereo|coordination)`
-- `ConformerID = X-<sha256(file)>`
-- `PoseID = P-<sha256(file)>`
-
----
-
-## 11. 映射与可逆性
-
-MicrostateLedger 通过 canonical atom id + sidecar JSON 保证跨软件映射可追踪：
-
-- Docking：`ligand.map.json`
-- MD：`atommap.json`（以及 gromacs/amber map）
-
-可逆判定基线：
-
-1. `canonical_atom_id` 在 docking map 中可查。
-2. 同一 `canonical_atom_id` 在 MD map 中可查。
-3. 可选：元素/连接关系一致性校验。
-
----
-
-## 12. 可复现与审计
-
-项目提供以下可复现保障：
-
-- 每个工件入库时记录 `sha256`
-- 每个阶段生成 `run_id`
-- 每个关键选择写入 `decisions`
-- 异常写入 `anomalies` 并挂接 `target_id`
-- `prov-export` 导出 PROV-JSON
-
-建议实践：
-
-- 每次大实验前保存 policy snapshot
-- 每次发布前执行 `ultimate_release_gate.py`
-- 把 `commands.log` 与 `artifact_manifest.json` 作为审计附件保留
-
----
-
-## 13. 终极门禁（Ultimate Release Gate）
-
-执行：
-
-```bash
-python scripts/ultimate_release_gate.py \
-  --outdir ultimate_test_runs/ultimate_release_gate_$(date +%F) \
-  --report-dir reports/ultimate_release_gate_$(date +%F) \
-  --commands-log reports/ultimate_release_gate_$(date +%F)/commands.log \
-  --seed 20260206 \
-  --n-repeats 3
-```
-
-产物：
-
-- `ULTIMATE_REPORT.md`
-- `artifact_manifest.json`
-- `commands.log`
-- `gate_3_1 ... gate_3_7` JSON
-
-详细说明见：`docs/ultimate_release_gate.md`
-
----
-
-## 14. GitHub 与 PyPI 发布前清单
-
-### 14.1 GitHub 发布前
-
-1. 工作区干净：`git status`
-2. 测试通过：`python -m pytest -q`
-3. 包可构建：`python -m build`
-4. README 渲染检查：`python -m twine check dist/*`
-5. CI workflow 存在：`.github/workflows/ci.yml`
-6. 版本号已确认：`pyproject.toml` 的 `project.version`
-7. 打 tag：`git tag v0.1.0`
-8. 推送分支与 tag。
-
-### 14.2 PyPI 发布前
-
-1. 先在 TestPyPI 验证上传
-2. 确保 `twine check` 无报错
-3. 检查 wheel/sdist 含必要文件（schema/policy/resources）
-4. 执行上传：
-
-```bash
-python -m twine upload dist/*
-```
-
-说明：若当前未发布到 PyPI，`pip install MicrostateLedger` 会失败，这是预期状态。
-
----
-
-## 15. 常见问题
-
-### Q1: `pip install -e .` 报 SOCKS/proxy 错误
-
-原因：代理依赖缺失（如 SOCKS）。
-
-处理：
-
-```bash
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+git clone https://github.com/woshuizhaol/MicrostateLedger.git
+cd MicrostateLedger
 python -m pip install -e .
 ```
 
-离线/受限环境可用：
+### 6.3 Optional extras
 
 ```bash
-python -m pip install -e . --no-build-isolation --no-deps
+python -m pip install "MicrostateLedger[cheminformatics]"
+python -m pip install "MicrostateLedger[docking]"
+python -m pip install "MicrostateLedger[md]"
+python -m pip install "MicrostateLedger[charges]"
+python -m pip install "MicrostateLedger[repro]"
 ```
 
-### Q2: 提示 `No space left on device`
+### 6.4 Shared-server wrapper mode
 
-原因：`/tmp` 或根分区空间不足。
-
-处理：把临时目录和 pip cache 挪到大盘：
+If your team uses per-tool isolated environments, use wrappers in `bin/`:
 
 ```bash
-export TMPDIR=/data/your_tmp
-export PIP_CACHE_DIR=/data/your_pip_cache
+./bin/msl --help
 ```
 
-### Q3: `msl` 命令找不到或 wrapper 不可用
+This mode is useful on shared compute servers where tools live in different envs.
 
-处理：
+## 7. Quick Start
 
-- 直接使用 `python -m msl.cli ...`
-- 或修正 `bin/*` 中硬编码路径（`ROOT`/`CONDA`）
+### 7.1 Initialize the ledger
 
-### Q4: 为什么某些阶段会记录 `missing_env` 决策
+```bash
+msl init
+```
 
-这是降级机制，表示对应可选环境不可用，系统将跳过该阶段并保留审计记录。
+### 7.2 Ingest and perceive
 
----
+```bash
+msl ingest "CCO"
+msl perceive <compound_id>
+```
 
-## 16. 许可证
+### 7.3 Enumerate microstates
 
-见 `LICENSE`。
+```bash
+msl enumerate <compound_id>
+```
 
-如果你用于受监管研发流程，建议把以下三类文件作为交付件归档：
+### 7.4 Generate conformers
 
-- policy snapshot
-- artifact manifest
-- commands log
+```bash
+msl conformers <microstate_id> --n 50
+```
+
+### 7.5 Docking preparation and ingest
+
+```bash
+msl dock-prep <microstate_id> <conformer_id>
+msl dock-ingest <conformer_id> <pose.pdbqt> --score -7.5
+msl dock-select <microstate_id> --k 20
+msl select-final <microstate_id> --pose-id <pose_id>
+```
+
+### 7.6 Charge and MD setup
+
+```bash
+msl charge <microstate_id> --method pype_resp --auto-qm --conformer-id <conformer_id>
+msl md-param <microstate_id> --charges-json <charges.json>
+```
+
+### 7.7 MD feedback and transition tracking
+
+```bash
+msl md-feedback <microstate_id> <probe.sdf>
+msl md-transition <microstate_id> <probe.sdf>
+```
+
+### 7.8 One-command demo
+
+```bash
+bash scripts/demo_full_pipeline.sh "CCO" demo_ethanol
+```
+
+## 8. Configuration
+
+The default project config file is `msl.toml`.
+
+Typical keys include:
+
+- `ledger_db`: SQLite path
+- `objects_dir`: artifact root
+- `runs_dir`: run output root
+- `reports_dir`: reports root
+- `policy_path`: active policy YAML
+- `envs.<stage>`: per-stage environment selection
+
+Policy behavior is controlled through `policies/default.yaml`, including:
+
+- pH range and enumeration limits
+- top-k/cap constraints
+- stage-level keep/drop behavior
+- optional fallback behavior when tools are missing
+
+## 9. CLI Command Guide
+
+### 9.1 Core lifecycle
+
+- `msl init`: initialize ledger database
+- `msl migrate`: apply schema migrations
+- `msl ingest`: register a standardized compound
+- `msl perceive`: generate risk signals before expansion
+- `msl enumerate`: generate microstates
+- `msl conformers`: create conformers
+
+### 9.2 Docking and selection
+
+- `msl receptor-add`: register receptor structure
+- `msl dock-prep`: export docking-ready ligand + mapping sidecar
+- `msl dock-ingest`: register docking poses and scores
+- `msl dock-select`: rank/select top poses
+- `msl select-final`: mark final microstate candidate for downstream
+
+### 9.3 Charges and MD
+
+- `msl charge`: generate/import per-atom charges
+- `msl md-param`: build MD-ready system artifacts
+- `msl md-feedback`: detect MD anomalies and record suggestions
+- `msl md-transition`: record observed state transition
+
+### 9.4 Diff and provenance
+
+- `msl diff-microstate`: compare chemistry-level state definitions
+- `msl diff-conformer`: compare geometry (RMSD/torsions)
+- `msl diff-charge`: compare charge vectors by canonical atom ids
+- `msl diff-pipeline`: compare run-level stage/tool/params
+- `msl prov-export`: export provenance as PROV-JSON
+
+### 9.5 Maintenance and ecosystem
+
+- `msl clean-invalid-microstates`: remove sanitize-failed records
+- `msl batch`: resumable batch execution
+- `msl dvc-track`, `msl dvc-init`: DVC utilities
+- `msl datalad-init`, `msl datalad-save`: DataLad utilities
+- `msl lwreg-init`, `msl lwreg-register`: lwreg integration
+- `msl demo`: full demonstration pipeline
+
+## 10. Data Model and Stable IDs
+
+Core entities:
+
+- `Compound`
+- `Microstate`
+- `Conformer`
+- `Pose`
+- `System`
+- `Decision`
+- `Anomaly`
+- `Edge`
+- `Artifact`
+
+ID strategy highlights:
+
+- `CompoundID`: derived from registration hash
+- `MicrostateID`: derived from `fixedH_inchi + charge + stereo + coordination signature`
+- `ConformerID/PoseID/ArtifactID`: derived from content hash
+
+This allows deterministic identity under fixed policy/tooling and explicit tracking of intended variability.
+
+## 11. Atom Mapping and Reversibility
+
+MicrostateLedger uses sidecar mapping files to preserve canonical atom identity across tool conversions.
+
+Typical artifacts:
+
+- Docking: `ligand.map.json`
+- MD/topology: `atommap.json`
+
+Goal:
+
+- A canonical atom id can be traced from RDKit representation to docking and MD representations.
+- Mapping evidence remains attached to run/artifact records in the ledger.
+
+## 12. Reproducibility and Auditability
+
+MicrostateLedger records provenance at each stage:
+
+- `runs`: stage, tool, params, status
+- `artifacts`: path + hash linkage
+- `decisions`: why objects were kept/dropped
+- `anomalies`: what failed/drifted and suggested next actions
+- `edges`: graph lineage between objects
+
+For reproducibility analysis:
+
+- Use repeated runs under fixed seed/policy and compare IDs/artifact hashes
+- Export pipeline diffs and PROV-JSON for external review
+
+## 13. Optional Engines and Graceful Degradation
+
+Some stages are optional and may be unavailable in minimal installs.
+
+Expected behavior:
+
+- Core stages still run where dependencies exist.
+- Missing optional tools should produce explicit decisions/logs instead of silent failure.
+- You can combine minimal core usage with selectively enabled advanced stages.
+
+## 14. Troubleshooting
+
+### Q1: `pip install` fails with SOCKS/proxy errors
+
+Symptom:
+
+- `Missing dependencies for SOCKS support`
+
+Fix:
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+python -m pip install --index-url https://pypi.org/simple MicrostateLedger
+```
+
+### Q2: `No space left on device`
+
+Symptom:
+
+- Build/install/temp operations fail due to full system partition.
+
+Fix:
+
+- Clean pip cache (`~/.cache/pip`)
+- Clean temporary files under `/tmp`
+- Move large non-project caches to data disks on shared servers
+
+### Q3: `msl` command not found
+
+Fix:
+
+```bash
+python -m pip install MicrostateLedger
+msl --help
+```
+
+If still missing, ensure you are in the correct environment:
+
+```bash
+which python
+which msl
+```
+
+### Q4: Stage records `missing_env` or skips optional components
+
+This is expected when optional engine environments are not installed.
+Use core commands first, then install corresponding extras/envs for that stage.
+
+## 15. License
+
+See `LICENSE`.
