@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 import os
 import io
+import sqlite3
 import math
 import uuid
 import shutil
 import re
+import subprocess
+import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -39,7 +42,22 @@ from msl.db import (
 )
 from msl.utils import ensure_dir, read_json, run_cmd, sha256_file, write_json
 
-app = typer.Typer(add_completion=False)
+app = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    pretty_exceptions_show_locals=False,
+)
+
+
+def _resolve_config_path(config: Optional[Path]) -> Path:
+    if config is not None:
+        return config
+    try:
+        return find_default_config()
+    except FileNotFoundError as e:
+        raise typer.BadParameter(
+            "msl.toml not found in current directory; pass --config /path/to/msl.toml"
+        ) from e
 
 
 def _load_policy(path: Path) -> Dict[str, Any]:
@@ -115,14 +133,224 @@ def _env_path(cfg, name: str) -> Path:
     return cfg.envs_base / name
 
 
+def _resolve_conda_executable(cfg) -> Optional[str]:
+    conda_raw = str(cfg.conda)
+    conda_path = Path(conda_raw)
+    if conda_path.exists():
+        return conda_raw
+    return shutil.which(conda_raw)
+
+
+def _resolve_user_bin(cmd: str) -> str:
+    if Path(cmd).exists():
+        return cmd
+    resolved = shutil.which(cmd)
+    if resolved:
+        return resolved
+    local_bin = Path.home() / ".local" / "bin" / cmd
+    if local_bin.exists():
+        return str(local_bin)
+    return cmd
+
+
+def _module_available(module_name: str) -> bool:
+    probe = subprocess.run(
+        [sys.executable, "-c", f"import {module_name}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return probe.returncode == 0
+
+
+def _short_error(exc: Exception) -> str:
+    msg = str(exc).strip()
+    if not msg:
+        return exc.__class__.__name__
+    if "STDERR:\n" in msg:
+        stderr = msg.split("STDERR:\n", 1)[1].strip()
+        if stderr:
+            lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+            for line in reversed(lines):
+                if line.startswith("Traceback"):
+                    continue
+                if line.startswith("File "):
+                    continue
+                if len(line) > 220:
+                    return line[:217] + "..."
+                return line
+            if lines:
+                return lines[0][:220]
+    line = msg.splitlines()[0]
+    if len(line) > 220:
+        return line[:217] + "..."
+    return line
+
+
+def _input_has_multiple_molecules(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    if suffix not in {".sdf", ".smi", ".smiles", ".txt"}:
+        return False
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            if suffix == ".sdf":
+                count = 0
+                for line in f:
+                    if line.strip() == "$$$$":
+                        count += 1
+                        if count > 1:
+                            return True
+                return False
+
+            count = 0
+            for line in f:
+                if line.strip():
+                    count += 1
+                    if count > 1:
+                        return True
+            return False
+    except Exception:
+        return False
+
+
+_ENV_CMD_PROBES = {
+    "dimorphite": "dimorphite_dl",
+    "meeko": "mk_prepare_ligand.py",
+    "dvc": "dvc",
+    "datalad": "datalad",
+    "lwreg": "lwreg",
+}
+
+_ENV_MODULE_PROBES = {
+    "rdkit": "rdkit",
+    "openff": "openff.toolkit",
+    "pype_resp": "pype_resp",
+    "meeko": "meeko",
+    "dimorphite": "dimorphite_dl",
+}
+
+_ENV_EXTRA_HINTS = {
+    "rdkit": "cheminformatics",
+    "dimorphite": "cheminformatics",
+    "meeko": "docking",
+    "openff": "md",
+    "pype_resp": "charges",
+    "dvc": "repro",
+    "datalad": "repro",
+    "lwreg": "repro",
+}
+
+
+def _install_hint_for_env(env_name: str) -> str:
+    extra = _ENV_EXTRA_HINTS.get(env_name)
+    if not extra:
+        return ""
+    return f" Try: pip install 'MicrostateLedger[{extra}]'."
+
+
+def _cmd_timeout_seconds() -> Optional[float]:
+    raw = os.environ.get("MSL_CMD_TIMEOUT_SEC", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError as e:
+        raise typer.BadParameter("MSL_CMD_TIMEOUT_SEC must be a positive number") from e
+    if value <= 0:
+        raise typer.BadParameter("MSL_CMD_TIMEOUT_SEC must be > 0")
+    return value
+
+
 def _env_available(cfg, name: str) -> bool:
-    return _env_path(cfg, name).exists()
+    env_path = _env_path(cfg, name)
+    if env_path.exists():
+        return True
+
+    # If conda is available, absence of the requested env should be treated as unavailable.
+    if _resolve_conda_executable(cfg):
+        return False
+
+    # No conda available: probe current runtime as a graceful fallback path.
+    cmd_probe = _ENV_CMD_PROBES.get(name)
+    if cmd_probe and Path(_resolve_user_bin(cmd_probe)).exists():
+        return True
+    module_probe = _ENV_MODULE_PROBES.get(name)
+    if module_probe and _module_available(module_probe):
+        return True
+    if cmd_probe or module_probe:
+        return False
+
+    # Unknown env label: allow execution and let the command fail with a clear message if needed.
+    return True
 
 
 def _run_in_env(cfg, env_name: str, cmd: List[str], cwd: Optional[Path] = None) -> str:
     env_path = _env_path(cfg, env_name)
-    full_cmd = [str(cfg.conda), "run", "-p", str(env_path)] + cmd
-    return run_cmd(full_cmd, cwd=cwd)
+    conda_exec = _resolve_conda_executable(cfg)
+
+    if not cmd:
+        raise typer.BadParameter(f"empty command for env '{env_name}'")
+
+    timeout_seconds = _cmd_timeout_seconds()
+
+    def _run_direct_with_env(stage_cmd: List[str], env_root: Optional[Path]) -> str:
+        direct_cmd = list(stage_cmd)
+        env_vars = os.environ.copy()
+        local_bin = str(Path.home() / ".local" / "bin")
+        env_vars["PATH"] = local_bin + os.pathsep + env_vars.get("PATH", "")
+
+        if env_root and env_root.exists():
+            env_bin = env_root / "bin"
+            env_vars["PATH"] = str(env_bin) + os.pathsep + env_vars.get("PATH", "")
+            # Amber-style tools (py_resp.py/pyresp_gen.py/sqm) are expected under AMBERHOME/bin.
+            if env_name == "pype_resp" and "AMBERHOME" not in env_vars:
+                if (env_bin / "py_resp.py").exists() and (env_bin / "pyresp_gen.py").exists():
+                    env_vars["AMBERHOME"] = str(env_root)
+
+        if direct_cmd[0] in {"python", "python3"}:
+            if env_root and (env_root / "bin" / "python").exists():
+                direct_cmd[0] = str(env_root / "bin" / "python")
+            else:
+                direct_cmd[0] = sys.executable
+        elif env_root and (env_root / "bin" / direct_cmd[0]).exists():
+            direct_cmd[0] = str(env_root / "bin" / direct_cmd[0])
+        else:
+            direct_cmd[0] = _resolve_user_bin(direct_cmd[0])
+
+        return run_cmd(direct_cmd, cwd=cwd, env=env_vars, timeout_seconds=timeout_seconds)
+
+    if env_path.exists():
+        try:
+            return _run_direct_with_env(cmd, env_path)
+        except RuntimeError as direct_err:
+            # Fallback to conda run when direct invocation fails inside managed env.
+            if conda_exec:
+                try:
+                    full_cmd = [conda_exec, "run", "-p", str(env_path)] + cmd
+                    return run_cmd(full_cmd, cwd=cwd, timeout_seconds=timeout_seconds)
+                except RuntimeError as conda_err:
+                    raise typer.BadParameter(f"stage '{env_name}' failed: {_short_error(conda_err)}") from conda_err
+            raise typer.BadParameter(f"stage '{env_name}' failed: {_short_error(direct_err)}") from direct_err
+        except FileNotFoundError as e:
+            missing = e.filename or cmd[0]
+            raise typer.BadParameter(
+                f"cannot execute stage '{env_name}': missing '{missing}'. "
+                "Install dependency in current environment or configure [envs] conda/base_dir."
+                + _install_hint_for_env(env_name)
+            ) from e
+
+    # Graceful fallback for deployments without conda-managed stage envs.
+    try:
+        return _run_direct_with_env(cmd, None)
+    except FileNotFoundError as e:
+        missing = e.filename or cmd[0]
+        raise typer.BadParameter(
+            f"cannot execute stage '{env_name}': missing '{missing}'. "
+            "Install dependency in current environment or configure [envs] conda/base_dir."
+            + _install_hint_for_env(env_name)
+        ) from e
+    except RuntimeError as e:
+        raise typer.BadParameter(f"stage '{env_name}' failed: {_short_error(e)}") from e
 
 
 def _scripts_path(cfg, name: str) -> Path:
@@ -160,22 +388,32 @@ def _rotbond_count(cfg, sdf_path: Path) -> int:
 @app.command()
 def init(config: Optional[Path] = typer.Option(None, "--config")):
     """Initialize ledger database."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     ensure_dir(cfg.root)
-    init_db(cfg.ledger_db, _schema_path(cfg))
+    try:
+        init_db(cfg.ledger_db, _schema_path(cfg))
+    except (sqlite3.Error, OSError, RuntimeError) as e:
+        raise typer.BadParameter(
+            f"failed to initialize ledger database at '{cfg.ledger_db}': {_short_error(e)}"
+        ) from e
     typer.echo(f"Initialized ledger at {cfg.ledger_db}")
 
 
 @app.command()
 def migrate(config: Optional[Path] = typer.Option(None, "--config")):
     """Migrate ledger schema to latest version."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
-    migrate_db(conn, _schema_path(cfg))
-    conn.commit()
-    conn.close()
+    try:
+        migrate_db(conn, _schema_path(cfg))
+        conn.commit()
+    except (RuntimeError, sqlite3.Error, OSError) as e:
+        conn.rollback()
+        raise typer.BadParameter(f"migrate failed: {_short_error(e)}") from e
+    finally:
+        conn.close()
     typer.echo("Schema migrated")
 
 
@@ -186,8 +424,12 @@ def ingest(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Ingest compound, standardize, and register compound ID."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
+    in_path = Path(input)
+    if in_path.exists() and _input_has_multiple_molecules(in_path):
+        raise typer.BadParameter(f"Input file contains multiple molecules: {input}. Use 'msl batch'.")
+
     policy = _load_policy(cfg.policy_path)
     ingest_cfg = policy.get("stages", {}).get("rdkit_ingest", {}) if isinstance(policy, dict) else {}
     keep_salts = bool(ingest_cfg.get("keep_salts", False))
@@ -222,8 +464,23 @@ def ingest(
         cmd += ["--keep-salts"]
     if not standardize:
         cmd += ["--no-standardize"]
-    out_json = _run_in_env(cfg, "rdkit", cmd)
-    data = json.loads(out_json)
+    try:
+        out_json = _run_in_env(cfg, "rdkit", cmd)
+        data = json.loads(out_json)
+    except Exception as e:
+        conn = connect(cfg.ledger_db)
+        insert_anomaly(
+            conn,
+            "AN-" + uuid.uuid4().hex[:12],
+            run_id,
+            input,
+            "ingest_failed",
+            json.dumps({"error": str(e)}),
+        )
+        finish_run(conn, run_id, "failed")
+        conn.commit()
+        conn.close()
+        raise typer.BadParameter(f"ingest failed for '{input}': {_short_error(e)}") from e
 
     reg_hash = data["reg_hash"]
     compound_id = ids.compound_id(reg_hash)
@@ -272,7 +529,7 @@ def perceive(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Perception: estimate microstate explosion risk."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     policy = _load_policy(cfg.policy_path)
     ph_min = policy["project"]["ph"]["min"]
@@ -388,7 +645,7 @@ def enumerate_microstates(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Enumerate microstates (protonation + tautomer + stereo)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     policy = _load_policy(cfg.policy_path)
 
@@ -626,9 +883,22 @@ def conformers(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Generate conformers for a microstate."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     policy = _load_policy(cfg.policy_path)
+
+    if n <= 0:
+        raise typer.BadParameter("--n must be > 0")
+    max_n = 2000
+    if n > max_n:
+        raise typer.BadParameter(f"--n too large ({n}); max {max_n}. Use batch splitting for very large jobs.")
+    if prune_rmsd < 0:
+        raise typer.BadParameter("--prune-rmsd must be >= 0")
+    if topk < 0:
+        raise typer.BadParameter("--topk must be >= 0")
+    if ccsf_topk < 0:
+        raise typer.BadParameter("--ccsf-topk must be >= 0")
+
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT sdf_path FROM microstates WHERE microstate_id = ?", (microstate_id,)).fetchone()
     if not row:
@@ -676,38 +946,52 @@ def conformers(
     ensure_dir(out_dir)
 
     cluster_used = False
-    if method == "peas":
-        script = _scripts_path(cfg, "peas_driver.py")
-        out_json = _run_in_env(cfg, "peas", ["python", str(script), "--input", str(sdf_path), "--out-dir", str(out_dir), "--n", str(n), "--prune_rmsd", str(prune_rmsd), "--experimental-ccs", str(experimental_ccs)])
-    else:
-        script = _scripts_path(cfg, "rdkit_conformers.py")
-        select_k = 0
-        cluster_threshold = 0.0
-        try:
-            select_k = int(policy["stages"]["conformer_generation"]["select_conformers"]["k"])
-        except Exception:
+    try:
+        if method == "peas":
+            script = _scripts_path(cfg, "peas_driver.py")
+            out_json = _run_in_env(cfg, "peas", ["python", str(script), "--input", str(sdf_path), "--out-dir", str(out_dir), "--n", str(n), "--prune_rmsd", str(prune_rmsd), "--experimental-ccs", str(experimental_ccs)])
+        else:
+            script = _scripts_path(cfg, "rdkit_conformers.py")
             select_k = 0
-        try:
-            by_list = policy["stages"]["conformer_generation"]["select_conformers"]["by"]
-            if isinstance(by_list, list) and "diversity_cluster" in by_list:
-                cluster_threshold = float(prune_rmsd) if prune_rmsd > 0 else 0.5
-                cluster_used = True
-        except Exception:
-            pass
-        cmd = ["python", str(script), "--input", str(sdf_path), "--out-dir", str(out_dir), "--n", str(n), "--prune_rmsd", str(prune_rmsd)]
-        if select_k and select_k > 0:
-            cmd += ["--select-k", str(select_k)]
-        if cluster_threshold and cluster_threshold > 0:
-            cmd += ["--cluster-threshold", str(cluster_threshold)]
-        if seed is not None and seed >= 0:
-            cmd += ["--seed", str(seed)]
-        out_json = _run_in_env(cfg, "rdkit", cmd)
+            cluster_threshold = 0.0
+            try:
+                select_k = int(policy["stages"]["conformer_generation"]["select_conformers"]["k"])
+            except Exception:
+                select_k = 0
+            try:
+                by_list = policy["stages"]["conformer_generation"]["select_conformers"]["by"]
+                if isinstance(by_list, list) and "diversity_cluster" in by_list:
+                    cluster_threshold = float(prune_rmsd) if prune_rmsd > 0 else 0.5
+                    cluster_used = True
+            except Exception:
+                pass
+            cmd = ["python", str(script), "--input", str(sdf_path), "--out-dir", str(out_dir), "--n", str(n), "--prune_rmsd", str(prune_rmsd)]
+            if select_k and select_k > 0:
+                cmd += ["--select-k", str(select_k)]
+            if cluster_threshold and cluster_threshold > 0:
+                cmd += ["--cluster-threshold", str(cluster_threshold)]
+            if seed is not None and seed >= 0:
+                cmd += ["--seed", str(seed)]
+            out_json = _run_in_env(cfg, "rdkit", cmd)
 
-    data = json.loads(out_json)
-    conformers = data.get("conformers", [])
-    n_total = int(data.get("n_total", len(conformers)))
-    n_selected = int(data.get("n_selected", len(conformers)))
-    cluster_used = bool(data.get("cluster_used", cluster_used))
+        data = json.loads(out_json)
+        conformers = data.get("conformers", [])
+        n_total = int(data.get("n_total", len(conformers)))
+        n_selected = int(data.get("n_selected", len(conformers)))
+        cluster_used = bool(data.get("cluster_used", cluster_used))
+    except Exception as e:
+        insert_anomaly(
+            conn,
+            "AN-" + uuid.uuid4().hex[:12],
+            run_id,
+            microstate_id,
+            "conformer_generation_failed",
+            json.dumps({"error": _short_error(e)}, ensure_ascii=False),
+        )
+        finish_run(conn, run_id, "failed")
+        conn.commit()
+        conn.close()
+        raise typer.BadParameter(f"conformer generation failed: {_short_error(e)}") from e
 
     if topk <= 0:
         try:
@@ -786,13 +1070,15 @@ def dock_prep(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Prepare docking PDBQT with Meeko and create atom mapping sidecar."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
-    row = conn.execute("SELECT sdf_path FROM conformers WHERE conformer_id = ?", (conformer_id,)).fetchone()
+    row = conn.execute("SELECT sdf_path, microstate_id FROM conformers WHERE conformer_id = ?", (conformer_id,)).fetchone()
     if not row:
         raise typer.BadParameter(f"Conformer {conformer_id} not found")
-    sdf_path = Path(row[0])
+    sdf_path = Path(row["sdf_path"])
+    if str(row["microstate_id"]) != microstate_id:
+        raise typer.BadParameter(f"Conformer {conformer_id} does not belong to microstate {microstate_id}")
 
     run_id = uuid.uuid4().hex
     insert_run(conn, run_id, "docking_prep", "meeko", json.dumps({"conformer_id": conformer_id}), "running", "")
@@ -879,12 +1165,56 @@ def dock_ingest(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Ingest docking results and register pose."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
-    row = conn.execute("SELECT sdf_path FROM conformers WHERE conformer_id = ?", (conformer_id,)).fetchone()
+    row = conn.execute("SELECT sdf_path, microstate_id FROM conformers WHERE conformer_id = ?", (conformer_id,)).fetchone()
     if not row:
         raise typer.BadParameter(f"Conformer {conformer_id} not found")
+
+    pose_path = Path(pdbqt_path)
+    if not pose_path.exists():
+        raise typer.BadParameter(f"Pose file not found: {pdbqt_path}")
+    if receptor_path and not Path(receptor_path).exists():
+        raise typer.BadParameter(f"Receptor file not found: {receptor_path}")
+
+    def _count_pose_atoms(path: Path) -> tuple[int, int]:
+        total = 0
+        heavy = 0
+        saw_model = False
+        in_model = False
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MODEL"):
+                    saw_model = True
+                    in_model = True
+                    continue
+                if saw_model and line.startswith("ENDMDL"):
+                    break
+                if line.startswith(("ATOM", "HETATM")) and ((not saw_model) or in_model):
+                    total += 1
+                    parts = line.split()
+                    atom_type = parts[-1].upper() if parts else ""
+                    if not atom_type.startswith("H"):
+                        heavy += 1
+        return total, heavy
+
+    expected_map = cfg.objects_dir / "docking" / str(row["microstate_id"]) / conformer_id / "ligand.map.json"
+    if expected_map.exists():
+        try:
+            m = read_json(expected_map)
+            expected_heavy = sum(
+                1
+                for e in m
+                if bool(e.get("present_in_pdbqt", True)) and str(e.get("symbol", "")).upper() != "H"
+            )
+        except Exception:
+            expected_heavy = 0
+        pose_atoms_total, pose_atoms_heavy = _count_pose_atoms(pose_path)
+        if expected_heavy and pose_atoms_heavy != expected_heavy:
+            raise typer.BadParameter(
+                f"Pose/conformer atom mismatch for {conformer_id}: expected {expected_heavy} heavy atoms from ligand map, got {pose_atoms_heavy} heavy atoms ({pose_atoms_total} total) in pose"
+            )
 
     run_id = uuid.uuid4().hex
     run_params = {"conformer_id": conformer_id, "pdbqt": pdbqt_path, "score": score}
@@ -922,8 +1252,20 @@ def receptor_add(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Register receptor structure."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
+    receptor_file = Path(receptor_path)
+    if not receptor_file.exists():
+        raise typer.BadParameter(f"Receptor file not found: {receptor_path}")
+    try:
+        text = receptor_file.read_text(encoding="utf-8", errors="ignore")
+    except Exception as e:
+        raise typer.BadParameter(f"Cannot read receptor file: {receptor_path}") from e
+    if not any(line.startswith(("ATOM", "HETATM", "REMARK")) for line in text.splitlines()[:200]):
+        raise typer.BadParameter(
+            f"Receptor format appears invalid (expected PDB/PDBQT ATOM/HETATM records): {receptor_path}"
+        )
+
     conn = connect(cfg.ledger_db)
     run_id = uuid.uuid4().hex
     insert_run(conn, run_id, "receptor_register", "msl", json.dumps({"path": receptor_path, "name": name}), "running", "")
@@ -944,9 +1286,11 @@ def dock_select(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Select top-k docking poses for a microstate and record decision."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     policy = _load_policy(cfg.policy_path)
+    if k <= 0:
+        raise typer.BadParameter("--k must be > 0")
     conn = connect(cfg.ledger_db)
     rows = conn.execute(
         """
@@ -997,7 +1341,7 @@ def dock_select(
             keys.append(float(row["score"] or 0.0))
         return tuple(keys)
 
-    rows_sorted = sorted(rows, key=rank_key)
+    rows_sorted = sorted(rows, key=lambda r: (*rank_key(r), str(r["pose_id"])))
     selected = [row["pose_id"] for row in rows_sorted[:k]]
     run_id = uuid.uuid4().hex
     insert_run(conn, run_id, "docking_select", "msl", json.dumps({"microstate_id": microstate_id, "k": k}), "running", "")
@@ -1026,12 +1370,24 @@ def select_final(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Record final microstate selection for MD."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT microstate_id FROM microstates WHERE microstate_id = ?", (microstate_id,)).fetchone()
     if not row:
         raise typer.BadParameter(f"Microstate {microstate_id} not found")
+    if pose_id:
+        pose_row = conn.execute(
+            """
+            SELECT 1
+            FROM poses
+            JOIN conformers ON poses.conformer_id = conformers.conformer_id
+            WHERE poses.pose_id = ? AND conformers.microstate_id = ?
+            """,
+            (pose_id, microstate_id),
+        ).fetchone()
+        if not pose_row:
+            raise typer.BadParameter(f"Pose {pose_id} does not belong to microstate {microstate_id}")
     run_id = uuid.uuid4().hex
     insert_run(conn, run_id, "select_final", "msl", json.dumps({"microstate_id": microstate_id, "pose_id": pose_id}), "running", "")
     insert_decision(
@@ -1069,8 +1425,14 @@ def charge(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Generate or import per-atom charges and register artifact."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
+    method = method.strip().lower()
+    if method == "resp":
+        raise typer.BadParameter("--method resp is not supported; use --method pype_resp")
+    if method not in {"gasteiger", "pype_resp"}:
+        raise typer.BadParameter("--method must be one of: gasteiger, pype_resp")
+
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT sdf_path FROM microstates WHERE microstate_id = ?", (microstate_id,)).fetchone()
     if not row:
@@ -1118,8 +1480,11 @@ def charge(
             sdf_in = Path(row_c[0])
         script = _scripts_path(cfg, "pype_resp_auto.py")
         qm_engine_eff = qm_engine.lower()
-        if qm_engine_eff in {"psi4", "orca", "auto"} and qm_theory == "PM6":
-            qm_theory = "HF/6-31G*"
+        qm_theory_eff = qm_theory.strip()
+        # Keep auto mode neutral here; the helper script decides final engine and
+        # can safely map theory after auto-detection.
+        if qm_engine_eff in {"psi4", "orca"} and qm_theory_eff.upper() == "PM6":
+            qm_theory_eff = "HF/6-31G*"
         cmd = [
             "python",
             str(script),
@@ -1132,7 +1497,7 @@ def charge(
             "--charge",
             str(formal_charge),
             "--qm-theory",
-            qm_theory,
+            qm_theory_eff,
             "--qm-engine",
             qm_engine_eff,
             "--multiplicity",
@@ -1200,7 +1565,7 @@ def md_param(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Parameterize MD system with OpenFF Interchange (base)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT sdf_path FROM microstates WHERE microstate_id = ?", (microstate_id,)).fetchone()
@@ -1224,6 +1589,36 @@ def md_param(
     out_dir = cfg.objects_dir / "md" / microstate_id
     ensure_dir(out_dir)
 
+    def _load_charge_map(path: Path) -> Dict[int, float]:
+        data = read_json(path)
+        if isinstance(data, dict):
+            data = data.get("charges", data)
+        if not isinstance(data, list):
+            raise typer.BadParameter(f"Invalid charges JSON format: {path}")
+        charge_map: Dict[int, float] = {}
+        for idx, row in enumerate(data):
+            if not isinstance(row, dict) or "canonical_atom_id" not in row or "charge" not in row:
+                raise typer.BadParameter(f"Invalid charge row at index {idx} in {path}")
+            cid = int(row["canonical_atom_id"])
+            if cid in charge_map:
+                raise typer.BadParameter(f"Duplicate canonical_atom_id {cid} in {path}")
+            charge_map[cid] = float(row["charge"])
+        return charge_map
+
+    def _load_atom_ids(path: Path) -> set[int]:
+        data = read_json(path)
+        if not isinstance(data, list):
+            raise typer.BadParameter(f"Invalid atom map format: {path}")
+        ids_set: set[int] = set()
+        for idx, row in enumerate(data):
+            if not isinstance(row, dict) or "canonical_atom_id" not in row:
+                raise typer.BadParameter(f"Invalid atom map row at index {idx} in {path}")
+            cid = int(row["canonical_atom_id"])
+            if cid in ids_set:
+                raise typer.BadParameter(f"Duplicate canonical_atom_id {cid} in atom map {path}")
+            ids_set.add(cid)
+        return ids_set
+
     if not charges_json:
         mdir = sdf_path.parent
         candidates = [
@@ -1235,6 +1630,25 @@ def md_param(
             if cand.exists():
                 charges_json = str(cand)
                 break
+
+    if charges_json:
+        charge_path = Path(charges_json)
+        if not charge_path.exists():
+            raise typer.BadParameter(f"Charges JSON not found: {charges_json}")
+        atom_map_path = sdf_path.parent / "atom_map.json"
+        if not atom_map_path.exists():
+            raise typer.BadParameter(
+                f"Atom map not found for microstate {microstate_id}: {atom_map_path}"
+            )
+        charge_ids = set(_load_charge_map(charge_path).keys())
+        atom_ids = _load_atom_ids(atom_map_path)
+        if charge_ids != atom_ids:
+            only_charge = sorted(charge_ids - atom_ids)
+            only_atom = sorted(atom_ids - charge_ids)
+            raise typer.BadParameter(
+                f"charges atom-id mismatch; only in charges: {only_charge[:10]} only in atom_map: {only_atom[:10]}"
+            )
+        charges_json = str(charge_path)
 
     script_openff = _scripts_path(cfg, "openff_interchange.py")
     cmd = ["python", str(script_openff), "--mapped-smiles", mapped_smiles, "--sdf", str(sdf_path), "--out-dir", str(out_dir), "--forcefield", forcefield]
@@ -1301,8 +1715,13 @@ def md_feedback(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Check MD snapshot for chirality or stereo changes and register anomalies."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
+    if not Path(probe_sdf).exists():
+        raise typer.BadParameter(f"Probe SDF not found: {probe_sdf}")
+    if map_json and not Path(map_json).exists():
+        raise typer.BadParameter(f"Map JSON not found: {map_json}")
+
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT sdf_path FROM microstates WHERE microstate_id = ?", (microstate_id,)).fetchone()
     if not row:
@@ -1325,8 +1744,51 @@ def md_feedback(
     write_json(report_path, report)
 
     insert_artifact(conn, ids.artifact_id(report_path), "md_feedback", str(report_path), sha256_file(report_path), run_id)
-    if report.get("chirality_changes") or report.get("double_bond_changes") or (isinstance(report.get("formula_change"), dict) and report.get("formula_change", {}).get("changed")):
-        insert_anomaly(conn, "AN-" + uuid.uuid4().hex[:12], run_id, microstate_id, "stereo_change", json.dumps(report))
+
+    chirality_changes = report.get("chirality_changes") or []
+    double_bond_changes = report.get("double_bond_changes") or []
+    formula_changed = bool((report.get("formula_change") or {}).get("changed")) if isinstance(report.get("formula_change"), dict) else False
+    recommendations = report.get("recommendations") if isinstance(report.get("recommendations"), list) else []
+
+    def _rec_for(rec_type: str) -> list[dict]:
+        return [r for r in recommendations if isinstance(r, dict) and r.get("type") == rec_type]
+
+    if chirality_changes:
+        insert_anomaly(
+            conn,
+            "AN-" + uuid.uuid4().hex[:12],
+            run_id,
+            microstate_id,
+            "chirality_change",
+            json.dumps({
+                "changes": chirality_changes,
+                "recommendations": _rec_for("lock_chirality"),
+            }),
+        )
+    if double_bond_changes:
+        insert_anomaly(
+            conn,
+            "AN-" + uuid.uuid4().hex[:12],
+            run_id,
+            microstate_id,
+            "double_bond_change",
+            json.dumps({
+                "changes": double_bond_changes,
+                "recommendations": _rec_for("lock_double_bond"),
+            }),
+        )
+    if formula_changed:
+        insert_anomaly(
+            conn,
+            "AN-" + uuid.uuid4().hex[:12],
+            run_id,
+            microstate_id,
+            "formula_change",
+            json.dumps({
+                "formula_change": report.get("formula_change"),
+                "recommendations": _rec_for("formula_change"),
+            }),
+        )
 
     finish_run(conn, run_id, "ok")
     conn.commit()
@@ -1341,8 +1803,11 @@ def md_transition(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Register observed microstate transition from MD snapshot."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
+    if not Path(probe_sdf).exists():
+        raise typer.BadParameter(f"Probe SDF not found: {probe_sdf}")
+
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT compound_id FROM microstates WHERE microstate_id = ?", (microstate_id,)).fetchone()
     if not row:
@@ -1359,6 +1824,33 @@ def md_transition(
     data = json.loads(out_json)
 
     new_mid = data["microstate_id"]
+    if new_mid == microstate_id:
+        try:
+            for p in sorted(out_dir.rglob("*"), reverse=True):
+                if p.is_file():
+                    p.unlink()
+            for p in sorted(out_dir.rglob("*"), reverse=True):
+                if p.is_dir():
+                    p.rmdir()
+            if out_dir.exists():
+                out_dir.rmdir()
+        except Exception:
+            pass
+        insert_decision(
+            conn,
+            "D-" + uuid.uuid4().hex[:12],
+            run_id,
+            microstate_id,
+            "md_transition",
+            "no_transition",
+            json.dumps({"probe": probe_sdf}),
+        )
+        finish_run(conn, run_id, "ok")
+        conn.commit()
+        conn.close()
+        typer.echo(microstate_id)
+        return
+
     final_dir = cfg.objects_dir / "microstates" / compound_id / new_mid
     ensure_dir(final_dir)
     # move generated files into final dir
@@ -1399,7 +1891,7 @@ def diff_microstate(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Diff two microstates (chemistry-level)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row_a = conn.execute("SELECT sdf_path FROM microstates WHERE microstate_id = ?", (microstate_a,)).fetchone()
@@ -1419,7 +1911,7 @@ def diff_conformer(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Diff two conformers (RMSD + torsions)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row_a = conn.execute("SELECT sdf_path FROM conformers WHERE conformer_id = ?", (conformer_a,)).fetchone()
@@ -1438,24 +1930,50 @@ def diff_charge(
     charge_b: str = typer.Argument(..., help="Charges JSON B"),
 ):
     """Diff two charge sets by canonical_atom_id."""
-    data_a = read_json(Path(charge_a))
-    data_b = read_json(Path(charge_b))
-    map_a = {int(c["canonical_atom_id"]): float(c["charge"]) for c in data_a}
-    map_b = {int(c["canonical_atom_id"]): float(c["charge"]) for c in data_b}
+
+    def _load_charge_map(path: Path, label: str) -> Dict[int, float]:
+        if not path.exists():
+            raise typer.BadParameter(f"{label} file not found: {path}")
+        data = read_json(path)
+        if isinstance(data, dict):
+            data = data.get("charges", data)
+        if not isinstance(data, list):
+            raise typer.BadParameter(f"{label} must be a list of charge records")
+        charge_map: Dict[int, float] = {}
+        for idx, row in enumerate(data):
+            if not isinstance(row, dict) or "canonical_atom_id" not in row or "charge" not in row:
+                raise typer.BadParameter(f"{label} invalid row at index {idx}")
+            cid = int(row["canonical_atom_id"])
+            if cid in charge_map:
+                raise typer.BadParameter(f"{label} has duplicate canonical_atom_id {cid}")
+            charge_map[cid] = float(row["charge"])
+        return charge_map
+
+    map_a = _load_charge_map(Path(charge_a), "charge_a")
+    map_b = _load_charge_map(Path(charge_b), "charge_b")
+
+    ids_a = set(map_a)
+    ids_b = set(map_b)
+    if ids_a != ids_b:
+        only_a = sorted(ids_a - ids_b)
+        only_b = sorted(ids_b - ids_a)
+        raise typer.BadParameter(
+            f"charge atom-id mismatch; only in A: {only_a[:10]} only in B: {only_b[:10]}"
+        )
 
     rows = []
-    for cid in sorted(set(map_a) | set(map_b)):
-        qa = map_a.get(cid, 0.0)
-        qb = map_b.get(cid, 0.0)
+    for cid in sorted(ids_a):
+        qa = map_a[cid]
+        qb = map_b[cid]
         rows.append({"canonical_atom_id": cid, "charge_a": qa, "charge_b": qb, "delta": qb - qa})
 
-    if rows:
-        deltas = [r["delta"] for r in rows]
-        mean = sum(deltas) / len(deltas)
-        rms = (sum(d * d for d in deltas) / len(deltas)) ** 0.5
-        summary = {"min": min(deltas), "max": max(deltas), "mean": mean, "rms": rms}
-    else:
-        summary = {}
+    deltas = [r["delta"] for r in rows]
+    summary = {
+        "min": min(deltas) if deltas else 0.0,
+        "max": max(deltas) if deltas else 0.0,
+        "mean": (sum(deltas) / len(deltas)) if deltas else 0.0,
+        "rms": ((sum(d * d for d in deltas) / len(deltas)) ** 0.5) if deltas else 0.0,
+    }
 
     typer.echo(json.dumps({"summary": summary, "deltas": rows}, ensure_ascii=False, indent=2))
 
@@ -1467,7 +1985,7 @@ def diff_pipeline(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Diff two pipeline runs (stage/tool/params)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row_a = conn.execute("SELECT stage, tool, params_json, status FROM runs WHERE run_id = ?", (run_a,)).fetchone()
@@ -1499,11 +2017,12 @@ def prov_export(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Export PROV-JSON for ledger provenance."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
 
     prov = {"entity": {}, "activity": {}, "wasGeneratedBy": {}, "wasDerivedFrom": {}}
+    missing_artifacts: List[str] = []
 
     def ent_id(raw: str) -> str:
         if raw.startswith("C-"):
@@ -1577,12 +2096,16 @@ def prov_export(
             "msl:path": row["path"],
         }
     for row in conn.execute("SELECT artifact_id, kind, path, sha256, run_id FROM artifacts").fetchall():
+        exists = Path(row["path"]).exists()
         prov["entity"][f"artifact:{row['artifact_id']}"] = {
             "prov:type": "Entity",
             "msl:kind": row["kind"],
             "msl:path": row["path"],
             "msl:sha256": row["sha256"],
+            "msl:exists": exists,
         }
+        if not exists:
+            missing_artifacts.append(row["path"])
         if row["run_id"]:
             prov["wasGeneratedBy"][f"gen:{row['artifact_id']}"] = {
                 "prov:entity": f"artifact:{row['artifact_id']}",
@@ -1609,10 +2132,63 @@ def prov_export(
             "msl:relation": row["relation"],
         }
 
+    if missing_artifacts:
+        prov["msl:missing_artifacts"] = sorted(set(missing_artifacts))
+
     out_path = output or (cfg.reports_dir / f"prov_{uuid.uuid4().hex[:8]}.json")
     ensure_dir(out_path.parent)
     write_json(out_path, prov)
     typer.echo(str(out_path))
+
+
+@app.command()
+def repair(
+    check_only: bool = typer.Option(True, help="Only report issues without modifying ledger"),
+    purge_missing_artifacts: bool = typer.Option(False, help="Delete ledger rows for missing artifact files"),
+    config: Optional[Path] = typer.Option(None, "--config"),
+):
+    """Audit ledger consistency and optionally purge missing artifact rows."""
+    cfg_path = _resolve_config_path(config)
+    cfg = load_config(cfg_path)
+    conn = connect(cfg.ledger_db)
+
+    missing = []
+    for row in conn.execute("SELECT artifact_id, kind, path, run_id FROM artifacts").fetchall():
+        pth = Path(row["path"])
+        if not pth.exists():
+            missing.append(
+                {
+                    "artifact_id": row["artifact_id"],
+                    "kind": row["kind"],
+                    "path": row["path"],
+                    "run_id": row["run_id"],
+                }
+            )
+
+    orphans = {
+        "edge_missing_src": int(conn.execute("SELECT COUNT(*) FROM edges e WHERE NOT EXISTS (SELECT 1 FROM compounds c WHERE c.compound_id=e.src_id) AND NOT EXISTS (SELECT 1 FROM microstates m WHERE m.microstate_id=e.src_id) AND NOT EXISTS (SELECT 1 FROM conformers x WHERE x.conformer_id=e.src_id) AND NOT EXISTS (SELECT 1 FROM poses p WHERE p.pose_id=e.src_id) AND NOT EXISTS (SELECT 1 FROM systems s WHERE s.system_id=e.src_id) AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.artifact_id=e.src_id) AND NOT EXISTS (SELECT 1 FROM receptors r WHERE r.receptor_id=e.src_id)").fetchone()[0]),
+        "edge_missing_dst": int(conn.execute("SELECT COUNT(*) FROM edges e WHERE NOT EXISTS (SELECT 1 FROM compounds c WHERE c.compound_id=e.dst_id) AND NOT EXISTS (SELECT 1 FROM microstates m WHERE m.microstate_id=e.dst_id) AND NOT EXISTS (SELECT 1 FROM conformers x WHERE x.conformer_id=e.dst_id) AND NOT EXISTS (SELECT 1 FROM poses p WHERE p.pose_id=e.dst_id) AND NOT EXISTS (SELECT 1 FROM systems s WHERE s.system_id=e.dst_id) AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.artifact_id=e.dst_id) AND NOT EXISTS (SELECT 1 FROM receptors r WHERE r.receptor_id=e.dst_id)").fetchone()[0]),
+        "artifact_missing_run": int(conn.execute("SELECT COUNT(*) FROM artifacts a WHERE a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.run_id=a.run_id)").fetchone()[0]),
+    }
+
+    purged = 0
+    if purge_missing_artifacts and missing:
+        miss_ids = [m["artifact_id"] for m in missing]
+        q = ",".join(["?"] * len(miss_ids))
+        conn.execute(f"DELETE FROM edges WHERE src_id IN ({q}) OR dst_id IN ({q})", miss_ids + miss_ids)
+        conn.execute(f"DELETE FROM artifacts WHERE artifact_id IN ({q})", miss_ids)
+        purged = len(miss_ids)
+        conn.commit()
+
+    report = {
+        "check_only": check_only,
+        "missing_artifact_count": len(missing),
+        "missing_artifacts": missing[:50],
+        "orphan_counts": orphans,
+        "purged_missing_artifacts": purged,
+    }
+    conn.close()
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 @app.command()
@@ -1622,7 +2198,7 @@ def clean_invalid_microstates(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Remove invalid microstates that fail RDKit sanitization."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     run_id = uuid.uuid4().hex
@@ -1732,7 +2308,7 @@ def inject(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Inject a manual microstate into the ledger."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT compound_id FROM compounds WHERE compound_id = ?", (parent,)).fetchone()
@@ -1798,7 +2374,7 @@ def policy_snapshot(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Snapshot current policy to reports/policies/<run_id>.yaml"""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     policy_path = cfg.policy_path
     if not policy_path.exists():
@@ -1823,7 +2399,7 @@ def checkout(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Restore policy snapshot for a run to current policy path (or --policy-out)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     snap = cfg.reports_dir / "policies" / f"{run_id}.yaml"
     if not snap.exists():
@@ -1845,7 +2421,7 @@ def batch(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Batch ingest + perceive + enumerate with resume support."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     in_path = Path(input)
     if not in_path.exists():
@@ -1864,9 +2440,17 @@ def batch(
     lines = [l.strip() for l in in_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     total = len(lines)
     processed = 0
+    smiles_cache: Dict[str, str] = {}
 
-    run_id = uuid.uuid4().hex
     conn = connect(cfg.ledger_db)
+    if resume:
+        stale_rows = conn.execute(
+            "SELECT run_id FROM runs WHERE stage = ? AND status = ?",
+            ("batch", "running"),
+        ).fetchall()
+        for row in stale_rows:
+            finish_run(conn, str(row["run_id"]), "aborted")
+    run_id = uuid.uuid4().hex
     insert_run(conn, run_id, "batch", "msl", json.dumps({"input": str(in_path), "resume": resume}), "running", "")
     conn.commit()
     conn.close()
@@ -1879,19 +2463,23 @@ def batch(
         parts = line.split()
         smiles = parts[0]
         name = parts[1] if len(parts) > 1 else ""
-        try:
-            cid_out = _capture_output(ingest, input=smiles, name=name, config=cfg_path)
-        except Exception as e:
-            errors.append({"index": idx, "smiles": smiles, "error": str(e)})
-            continue
-        cid = ""
-        for ln in cid_out.splitlines()[::-1]:
-            if ln.strip():
-                cid = ln.strip()
-                break
-        if not cid:
-            errors.append({"index": idx, "smiles": smiles, "error": "ingest returned empty compound id"})
-            continue
+        if smiles in smiles_cache:
+            cid = smiles_cache[smiles]
+        else:
+            try:
+                cid_out = _capture_output(ingest, input=smiles, name=name, config=cfg_path)
+            except Exception as e:
+                errors.append({"index": idx, "smiles": smiles, "error": str(e)})
+                continue
+            cid = ""
+            for ln in cid_out.splitlines()[::-1]:
+                if ln.strip():
+                    cid = ln.strip()
+                    break
+            if not cid:
+                errors.append({"index": idx, "smiles": smiles, "error": "ingest returned empty compound id"})
+                continue
+            smiles_cache[smiles] = cid
 
         try:
             conn = connect(cfg.ledger_db)
@@ -1924,7 +2512,7 @@ def dvc_track(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Track data artifacts with DVC (adds .dvc files)."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     run_id = uuid.uuid4().hex
     conn = connect(cfg.ledger_db)
@@ -1946,10 +2534,11 @@ def dvc_track(
 def datalad_init(
     path: str = typer.Option(".", help="Dataset path"),
     force: bool = typer.Option(False, help="Force creation in non-empty directory"),
+    no_annex: bool = typer.Option(False, "--no-annex", help="Create plain Git repo without git-annex"),
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Initialize a DataLad dataset."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     home_dir = cfg.root / ".datalad_home"
     ensure_dir(home_dir)
@@ -1962,11 +2551,25 @@ def datalad_init(
         "GIT_COMMITTER_EMAIL=msl@example.com",
     ]
     cmd = env_bits + ["datalad", "create"]
+    if no_annex:
+        cmd.append("--no-annex")
     if force:
         cmd.append("--force")
     cmd.append(path)
-    _run_in_env(cfg, "datalad", cmd, cwd=cfg.root)
-    typer.echo("DataLad dataset created")
+    try:
+        _run_in_env(cfg, "datalad", cmd, cwd=cfg.root)
+        typer.echo("DataLad dataset created")
+    except typer.BadParameter as e:
+        msg = str(e)
+        if (not no_annex) and ("No working git-annex" in msg):
+            fallback = env_bits + ["datalad", "create", "--no-annex"]
+            if force:
+                fallback.append("--force")
+            fallback.append(path)
+            _run_in_env(cfg, "datalad", fallback, cwd=cfg.root)
+            typer.echo("DataLad dataset created (no-annex fallback)")
+            return
+        raise
 
 
 @app.command()
@@ -1976,7 +2579,7 @@ def datalad_save(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Save changes to DataLad dataset."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     home_dir = cfg.root / ".datalad_home"
     ensure_dir(home_dir)
@@ -2000,7 +2603,7 @@ def lwreg_init(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Initialize lwreg database and config."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     cfg_path = cfg.root / config_path
     db_file = cfg.root / db_path
@@ -2017,7 +2620,7 @@ def lwreg_register(
     config: Optional[Path] = typer.Option(None, "--config"),
 ):
     """Register a compound in lwreg and store external reference."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     conn = connect(cfg.ledger_db)
     row = conn.execute("SELECT parent_sdf_path FROM compounds WHERE compound_id = ?", (compound_id,)).fetchone()
@@ -2046,7 +2649,7 @@ def lwreg_register(
 @app.command()
 def dvc_init(config: Optional[Path] = typer.Option(None, "--config")):
     """Initialize DVC in project root."""
-    cfg_path = config or find_default_config()
+    cfg_path = _resolve_config_path(config)
     cfg = load_config(cfg_path)
     init_cmd = ["dvc", "init", "-q"]
     if not (cfg.root / ".git").exists():
@@ -2086,6 +2689,12 @@ def demo(
         if cfg_guess:
             conda_path = cfg_guess.conda
             envs_path = cfg_guess.envs_base
+
+    # Explicit CLI options must override inferred defaults.
+    if conda is not None:
+        conda_path = Path(conda)
+    if envs_base is not None:
+        envs_path = Path(envs_base)
 
     if conda_path is None:
         conda_path = Path(os.environ.get("MSL_CONDA", conda or "conda"))
@@ -2144,7 +2753,7 @@ log_dir = \"logs\"\n"""
     mid = row[0]
     conn.close()
 
-    conformers(mid, method="rdkit", n=30, config=cfg_path)
+    conformers(mid, method="rdkit", n=30, prune_rmsd=0.5, topk=0, seed=-1, use_seer=False, seer_mode="pos", use_ccsf=False, ccsf_topk=0, experimental_ccs=0.0, config=cfg_path)
 
     conn = connect(out_dir / "ledger.sqlite")
     row = conn.execute("SELECT conformer_id FROM conformers WHERE microstate_id = ? ORDER BY created_at DESC LIMIT 1", (mid,)).fetchone()
@@ -2159,14 +2768,14 @@ log_dir = \"logs\"\n"""
     ensure_dir(rec_dir)
     rec_path = rec_dir / "demo_receptor.pdb"
     rec_path.write_text("RECEPTOR\n", encoding="utf-8")
-    dock_ingest(xid, str(out_dir / "objects" / "docking" / mid / xid / "ligand.pdbqt"), score=-7.5, receptor_path=rec_path, receptor_name="demo_rec", config=cfg_path)
-    dock_select(mid, k=1, config=cfg_path)
+    dock_ingest(xid, str(out_dir / "objects" / "docking" / mid / xid / "ligand.pdbqt"), score=-7.5, receptor_path=str(rec_path), receptor_name="demo_rec", tool="vina", params_json="", config=cfg_path)
+    dock_select(mid, k=1, by="", config=cfg_path)
 
-    charge(mid, method="pype_resp", auto_qm=True, qm_engine="auto", qm_theory="HF/6-31G*", points_per_atom=60, probe=1.4, conformer_id=xid, config=cfg_path)
-    md_param(mid, config=cfg_path)
+    charge(mid, method="pype_resp", charges_json="", mol2="", resp_input="", espot="", qin="", polariz="", auto_qm=True, qm_theory="HF/6-31G*", qm_engine="auto", multiplicity=1, points_per_atom=60, probe=1.4, conformer_id=xid, config=cfg_path)
+    md_param(mid, forcefield="openff-2.1.0.offxml", charges_json="", config=cfg_path)
     ms_sdf = out_dir / "objects" / "microstates" / cid / mid / "microstate.sdf"
-    md_feedback(mid, ms_sdf, config=cfg_path)
-    md_transition(mid, ms_sdf, config=cfg_path)
+    md_feedback(mid, str(ms_sdf), map_json="", config=cfg_path)
+    md_transition(mid, str(ms_sdf), config=cfg_path)
     prov_export(output=out_dir / "reports" / "prov_demo.json", config=cfg_path)
 
     typer.echo(f"Demo finished. Root: {out_dir} Compound: {cid} Microstate: {mid} Conformer: {xid}")

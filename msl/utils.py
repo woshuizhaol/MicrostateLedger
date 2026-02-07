@@ -44,15 +44,30 @@ def write_json(path: str | Path, data: Any) -> None:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def run_cmd(cmd: List[str], cwd: Optional[str | Path] = None) -> str:
-    result = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+def run_cmd(
+    cmd: List[str],
+    cwd: Optional[str | Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout_seconds: Optional[float] = None,
+) -> str:
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as e:
+        cmd_str = " ".join(cmd)
+        raise RuntimeError(
+            f"Command timed out ({timeout_seconds}s): {cmd_str}\n"
+            f"STDOUT:\n{(e.stdout or '')}\nSTDERR:\n{(e.stderr or '')}"
+        ) from e
+
     if result.returncode != 0:
         cmd_str = " ".join(cmd)
         raise RuntimeError(

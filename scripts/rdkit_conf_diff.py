@@ -49,7 +49,36 @@ def main() -> None:
     mol_a_h = Chem.RemoveHs(mol_a)
     mol_b_h = Chem.RemoveHs(mol_b)
 
-    rmsd = rdMolAlign.GetBestRMS(mol_a_h, mol_b_h)
+    if mol_a_h.GetNumAtoms() != mol_b_h.GetNumAtoms():
+        print(
+            json.dumps(
+                {
+                    "alignable": False,
+                    "reason": "atom_count_mismatch",
+                    "atoms_a": int(mol_a_h.GetNumAtoms()),
+                    "atoms_b": int(mol_b_h.GetNumAtoms()),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    try:
+        rmsd = rdMolAlign.GetBestRMS(mol_a_h, mol_b_h)
+    except Exception as e:
+        print(
+            json.dumps(
+                {
+                    "alignable": False,
+                    "reason": "alignment_failed",
+                    "error": str(e),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
 
     torsions = []
     for a, b in _rotatable_bonds(mol_a_h):
@@ -70,7 +99,7 @@ def main() -> None:
             "delta": float(delta),
         })
 
-    print(json.dumps({"rmsd": float(rmsd), "torsions": torsions}, ensure_ascii=False, indent=2))
+    print(json.dumps({"alignable": True, "rmsd": float(rmsd), "torsions": torsions}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

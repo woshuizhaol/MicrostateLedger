@@ -1,6 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="/data/workplace/wyx/MicrostateLedger"
-CONDA="/data/workplace/miniconda/bin/conda"
+
+ROOT_DEFAULT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${MSL_ROOT:-$ROOT_DEFAULT}"
+CONDA_DEFAULT="${CONDA_EXE:-conda}"
+CONDA="${MSL_CONDA:-$CONDA_DEFAULT}"
+ENV_PREFIX="${MSL_ENV_PREFIX:-$ROOT/envs/msl-core}"
+
+if [[ ! -d "$ROOT" ]]; then
+  echo "MSL root not found: $ROOT" >&2
+  exit 1
+fi
+
 cd "$ROOT"
-exec "$CONDA" run -p "$ROOT/envs/msl-core" python -m msl.cli "$@"
+
+if command -v "$CONDA" >/dev/null 2>&1 && [[ -d "$ENV_PREFIX" ]]; then
+  exec "$CONDA" run -p "$ENV_PREFIX" python -m msl.cli "$@"
+fi
+
+if [[ -x "$ENV_PREFIX/bin/python" ]]; then
+  exec "$ENV_PREFIX/bin/python" -m msl.cli "$@"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -m msl.cli "$@"
+fi
+
+echo "Cannot find a python runtime for msl. Set MSL_CONDA/MSL_ENV_PREFIX or install python3." >&2
+exit 1

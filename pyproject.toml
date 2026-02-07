@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "microstateledger"
-version = "0.1.0"
+version = "0.1.1"
 description = "Microstate version-control system for drug discovery workflows"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,8 +37,6 @@ docking = [
   "meeko>=0.5",
 ]
 md = [
-  "openff-toolkit>=0.14",
-  "openff-interchange>=0.3",
   "openmm>=8.0",
 ]
 charges = [

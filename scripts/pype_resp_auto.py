@@ -31,9 +31,13 @@ VDW_RADII = {
 
 
 def _default_qm_theory(engine: str, qm_theory: str) -> str:
-    if engine in {"psi4", "orca"} and qm_theory == "PM6":
+    theory = qm_theory.strip()
+    if engine in {"psi4", "orca"} and theory.upper() == "PM6":
         return "HF/6-31G*"
-    return qm_theory
+    # SQM supports semi-empirical keywords; map HF/basis-like input to PM6.
+    if engine == "sqm" and (not theory or "/" in theory):
+        return "PM6"
+    return theory
 
 
 def _parse_qm_theory(qm_theory: str) -> tuple[str, str]:

@@ -87,6 +87,12 @@ Optional tooling by stage:
 - PyPE_RESP / external QM tools (charge workflows)
 - DVC, DataLad, lwreg (governance integrations)
 
+SQLite operational notes:
+
+- Prefer local SSD paths for `ledger.sqlite`; SQLite on NFS/shared mounts may have lock latency.
+- For high parallelism, use one ledger per job and merge results later via exported artifacts/provenance.
+- If you hit `database is locked`, retry with serialized writers (or separate ledgers) instead of forcing shared writes.
+
 ## 6. Installation
 
 ### 6.1 Install from PyPI (recommended for users)

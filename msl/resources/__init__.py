@@ -24,12 +24,11 @@ def ensure_resource_dir(subdir: str) -> Path:
         )
     )
     target = cache_base / __version__ / subdir
-    if target.exists():
-        return target
     src = resource_root() / subdir
     target.parent.mkdir(parents=True, exist_ok=True)
     with resources.as_file(src) as src_path:
         if src_path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src_path, target, dirs_exist_ok=True)
         else:
             target.mkdir(parents=True, exist_ok=True)

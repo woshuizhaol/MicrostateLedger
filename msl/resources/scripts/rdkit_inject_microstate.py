@@ -92,10 +92,14 @@ def main() -> None:
     except Exception:
         pass
 
-    fixedh = Chem.MolToInchi(Chem.AddHs(mol, addCoords=False), options="/FixedH")
-    stereo_tag = Chem.MolToSmiles(mol, isomericSmiles=True)
-    charge = Chem.GetFormalCharge(mol)
-    coord_sig = coordination_signature(mol)
+    mol_nomap = Chem.Mol(mol)
+    for atom in mol_nomap.GetAtoms():
+        atom.SetAtomMapNum(0)
+
+    fixedh = Chem.MolToInchi(Chem.AddHs(mol_nomap, addCoords=False), options="/FixedH")
+    stereo_tag = Chem.MolToSmiles(mol_nomap, isomericSmiles=True)
+    charge = Chem.GetFormalCharge(mol_nomap)
+    coord_sig = coordination_signature(mol_nomap)
     mid = microstate_id(fixedh, charge, stereo_tag, coord_sig)
 
     out_dir = Path(args.out_dir)

@@ -126,8 +126,37 @@ CREATE TABLE IF NOT EXISTS atom_maps (
   FOREIGN KEY (microstate_id) REFERENCES microstates(microstate_id)
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_compounds_reg_hash ON compounds(reg_hash);
 CREATE INDEX IF NOT EXISTS idx_microstates_compound ON microstates(compound_id);
 CREATE INDEX IF NOT EXISTS idx_conformers_microstate ON conformers(microstate_id);
 CREATE INDEX IF NOT EXISTS idx_poses_conformer ON poses(conformer_id);
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_id);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_edges_src_exists
+BEFORE INSERT ON edges
+BEGIN
+  SELECT CASE WHEN
+    NOT EXISTS (SELECT 1 FROM compounds WHERE compound_id = NEW.src_id)
+    AND NOT EXISTS (SELECT 1 FROM microstates WHERE microstate_id = NEW.src_id)
+    AND NOT EXISTS (SELECT 1 FROM conformers WHERE conformer_id = NEW.src_id)
+    AND NOT EXISTS (SELECT 1 FROM poses WHERE pose_id = NEW.src_id)
+    AND NOT EXISTS (SELECT 1 FROM systems WHERE system_id = NEW.src_id)
+    AND NOT EXISTS (SELECT 1 FROM artifacts WHERE artifact_id = NEW.src_id)
+    AND NOT EXISTS (SELECT 1 FROM receptors WHERE receptor_id = NEW.src_id)
+  THEN RAISE(ABORT, 'edge src_id does not reference any known entity') END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_edges_dst_exists
+BEFORE INSERT ON edges
+BEGIN
+  SELECT CASE WHEN
+    NOT EXISTS (SELECT 1 FROM compounds WHERE compound_id = NEW.dst_id)
+    AND NOT EXISTS (SELECT 1 FROM microstates WHERE microstate_id = NEW.dst_id)
+    AND NOT EXISTS (SELECT 1 FROM conformers WHERE conformer_id = NEW.dst_id)
+    AND NOT EXISTS (SELECT 1 FROM poses WHERE pose_id = NEW.dst_id)
+    AND NOT EXISTS (SELECT 1 FROM systems WHERE system_id = NEW.dst_id)
+    AND NOT EXISTS (SELECT 1 FROM artifacts WHERE artifact_id = NEW.dst_id)
+    AND NOT EXISTS (SELECT 1 FROM receptors WHERE receptor_id = NEW.dst_id)
+  THEN RAISE(ABORT, 'edge dst_id does not reference any known entity') END;
+END;

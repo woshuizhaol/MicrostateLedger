@@ -15,12 +15,19 @@ def _read_input(inp: str) -> Chem.Mol:
     if p.exists():
         if p.suffix.lower() in {".sdf", ".mol"}:
             suppl = Chem.SDMolSupplier(str(p), removeHs=False)
-            mol = next((m for m in suppl if m is not None), None)
+            mols = [m for m in suppl if m is not None]
+            if not mols:
+                raise ValueError("Failed to read molecule")
+            if len(mols) > 1:
+                raise ValueError("Multiple molecules in one file are not supported; use msl batch")
+            mol = mols[0]
         else:
-            text = p.read_text(encoding="utf-8").strip().splitlines()
-            if not text:
+            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if not lines:
                 raise ValueError("Empty input file")
-            smi = text[0].split()[0]
+            if len(lines) > 1:
+                raise ValueError("Multiple molecules in one file are not supported; use msl batch")
+            smi = lines[0].split()[0]
             mol = Chem.MolFromSmiles(smi)
     else:
         mol = Chem.MolFromSmiles(inp)

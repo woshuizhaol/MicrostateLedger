@@ -28,6 +28,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA foreign_keys = ON")
     except Exception:
         pass
     return conn
@@ -35,13 +36,20 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 def migrate_db(conn: sqlite3.Connection, schema_path: str | Path) -> None:
     version = _get_user_version(conn)
-    if version == 0 and not _has_table(conn, "runs"):
-        with open(schema_path, "r", encoding="utf-8") as f:
-            conn.executescript(f.read())
-        _set_user_version(conn, SCHEMA_VERSION)
-        return
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Ledger schema version {version} is newer than supported {SCHEMA_VERSION}. "
+            "Downgrade is not supported; use a matching/newer MicrostateLedger version."
+        )
+
+    # Always apply schema DDL (IF NOT EXISTS) so partially migrated/legacy DBs
+    # recover missing tables/indexes safely.
+    with open(schema_path, "r", encoding="utf-8") as f:
+        schema_sql = f.read()
+
+    conn.executescript(schema_sql)
+
     if version < SCHEMA_VERSION:
-        # Placeholder for future migrations; keep schema compatible and bump version.
         _set_user_version(conn, SCHEMA_VERSION)
 
 

@@ -23,21 +23,46 @@ METAL_ATOMIC_NUMS = set([
     82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94,
 ])
 
+COORDINATION_MOTIFS = [
+    ("carboxylate", Chem.MolFromSmarts("[CX3](=O)[O-]")),
+    ("carboxylic_acid", Chem.MolFromSmarts("[CX3](=O)[OH]")),
+    ("hydroxamate", Chem.MolFromSmarts("[CX3](=O)N[O-]")),
+    ("catechol", Chem.MolFromSmarts("c1ccc(O)c(O)cc1")),
+    ("beta_diketonate", Chem.MolFromSmarts("O=C-C(=O)")),
+    ("pyridine", Chem.MolFromSmarts("n1ccccc1")),
+    ("imidazole", Chem.MolFromSmarts("n1cncc1")),
+    ("bipyridine", Chem.MolFromSmarts("n1ccccn1")),
+    ("phenanthroline", Chem.MolFromSmarts("n1ccc2ncccc2c1")),
+    ("thiol", Chem.MolFromSmarts("[SX2H]")),
+    ("thioether", Chem.MolFromSmarts("[SX2]([#6])[#6]")),
+    ("phosphine", Chem.MolFromSmarts("[PX3]")),
+]
+
 
 def coordination_signature(mol: Chem.Mol) -> str:
     metals = []
-    donors = set()
+    donors = []
     for atom in mol.GetAtoms():
         z = atom.GetAtomicNum()
         if z in METAL_ATOMIC_NUMS:
             metals.append(atom.GetSymbol())
-        if z in (7, 8, 16):
-            donors.add(atom.GetSymbol())
-    if not metals and not donors:
+        if atom.GetSymbol() in ("N", "O", "S", "P") and atom.GetFormalCharge() <= 0:
+            donors.append(atom.GetSymbol())
+
+    motifs = []
+    for name, smarts in COORDINATION_MOTIFS:
+        if smarts is None:
+            continue
+        if mol.HasSubstructMatch(smarts):
+            motifs.append(name)
+
+    if not metals and not donors and not motifs:
         return ""
     metals_str = ",".join(sorted(set(metals))) if metals else "none"
-    donors_str = ",".join(sorted(donors)) if donors else "none"
-    return f"metals:{metals_str};donors:{donors_str}"
+    donors_str = ",".join(sorted(set(donors))) if donors else "none"
+    donor_count = len(donors)
+    motifs_str = ",".join(sorted(set(motifs))) if motifs else "none"
+    return f"metals:{metals_str};donors:{donors_str};donor_count:{donor_count};motifs:{motifs_str}"
 
 
 def apply_atom_map(mol: Chem.Mol) -> list[dict]:
@@ -72,10 +97,14 @@ def main() -> None:
     except Exception as exc:
         raise SystemExit(f"sanitize failed: {exc}")
 
-    fixedh = Chem.MolToInchi(mol, options="/FixedH")
-    stereo_tag = Chem.MolToSmiles(mol, isomericSmiles=True)
-    charge = Chem.GetFormalCharge(mol)
-    coord_sig = coordination_signature(mol)
+    mol_nomap = Chem.Mol(mol)
+    for atom in mol_nomap.GetAtoms():
+        atom.SetAtomMapNum(0)
+
+    fixedh = Chem.MolToInchi(Chem.AddHs(mol_nomap, addCoords=False), options="/FixedH")
+    stereo_tag = Chem.MolToSmiles(mol_nomap, isomericSmiles=True)
+    charge = Chem.GetFormalCharge(mol_nomap)
+    coord_sig = coordination_signature(mol_nomap)
     mid = microstate_id(fixedh, charge, stereo_tag, coord_sig)
 
     mapping = apply_atom_map(mol)
