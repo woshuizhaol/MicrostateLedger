@@ -317,4 +317,10 @@ Expected behavior:
 
 ## 14. License
 
-See `LICENSE`.
+This project is released under the MIT License. See `LICENSE`.
+
+## 15. Citation
+
+If you use MicrostateLedger in your work, please cite the accompanying study
+(see `CITATION.cff`). MicrostateLedger is the reference implementation of the
+microstate-identity and provenance framework described there.

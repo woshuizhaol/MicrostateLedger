@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "MicrostateLedger: a microstate version-control system for drug discovery workflows"
+abstract: >-
+  MicrostateLedger turns protonation, tautomer, stereochemistry, conformation,
+  and atom-mapping decisions into first-class, stably identified, tracked objects
+  across multi-tool molecular modeling pipelines (RDKit, docking, MD, QM). It is
+  the reference implementation of the microstate-identity and provenance framework
+  used to localize and correct microstate-assignment errors.
+type: software
+version: "1.0.0"
+date-released: "2026-07-03"
+license: MIT
+repository-code: "https://github.com/woshuizhaol/MicrostateLedger"
+url: "https://github.com/woshuizhaol/MicrostateLedger"
+authors:
+  - family-names: Wang
+    given-names: Yuxuan
+keywords:
+  - cheminformatics
+  - microstate
+  - protonation
+  - tautomer
+  - provenance
+  - reproducibility
+  - docking
+preferred-citation:
+  type: article
+  title: "Dominant-microstate errors are systematic and physically consequential yet invisible to docking enrichment"
+  authors:
+    - family-names: Wang
+      given-names: Yuxuan
+  year: 2026
+  # doi: TO-BE-ADDED-ON-ACCEPTANCE

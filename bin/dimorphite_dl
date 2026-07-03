@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="/data/workplace/wyx/MicrostateLedger"
-CONDA="/data/workplace/miniconda/bin/conda"
-exec "$CONDA" run -p "$ROOT/envs/dimorphite" dimorphite_dl "$@"

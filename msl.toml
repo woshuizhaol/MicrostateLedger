@@ -1,6 +1,6 @@
 [project]
 name = "MicrostateLedger"
-root = "/data/workplace/wyx/MicrostateLedger"
+root = "."
 objects_dir = "objects"
 runs_dir = "runs"
 reports_dir = "reports"
@@ -8,8 +8,9 @@ policy = "policies/default.yaml"
 ledger_db = "ledger.sqlite"
 
 [envs]
-conda = "/data/workplace/miniconda/bin/conda"
+conda = "conda"
 base_dir = "envs"
+perception = "base"
 
 [logging]
 level = "INFO"

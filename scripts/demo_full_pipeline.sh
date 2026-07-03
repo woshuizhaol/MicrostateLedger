@@ -28,8 +28,8 @@ policy = "$ROOT/policies/default.yaml"
 ledger_db = "ledger.sqlite"
 
 [envs]
-conda = "/data/workplace/miniconda/bin/conda"
-base_dir = "/data/workplace/wyx/MicrostateLedger/envs"
+conda = "conda"
+base_dir = "$MSL_ROOT/envs"
 
 [logging]
 level = "INFO"
